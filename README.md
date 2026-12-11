@@ -36,6 +36,24 @@ While existing perception systems for autonomous driving scenarios have largely 
 
 We extensively evaluate Talk2BEV on a large number of scene understanding tasks that rely on both the ability to interpret freefrom natural language queries, and in grounding these queries to the visual context embedded into the language-enhanced BEV map. To enable further research in LVLMs for autonomous driving scenarios, we develop and release Talk2BEV-Bench, a benchmark encom- passing 1000 human-annotated BEV scenarios, with more than 20,000 questions and ground-truth responses from the NuScenes dataset.
 
+## Environments
+
+Talk2BEV builds on several projects that each need their own environment, so each stage runs in its own:
+
+| Stage | Script | Environment |
+| --- | --- | --- |
+| Talk2BEV-Base | `data/generate_base.py` | [ST-P3](https://github.com/OpenDriveLab/ST-P3)'s conda env + [`requirements/base.txt`](./requirements/base.txt) |
+| Talk2BEV-Captions | `data/generate_captions.py` | the captioning model's env ([MiniGPT-4](https://github.com/Vision-CAIR/MiniGPT-4), or `pip install salesforce-lavis` for BLIP-2 / InstructBLIP) + [`requirements/captions.txt`](./requirements/captions.txt) |
+| Evaluation | `evaluation/*.py` | any Python 3.8+ env + [`requirements/eval.txt`](./requirements/eval.txt) |
+| Click2Chat | `click2chat/*.py` | see [Click2Chat](./click2chat/README.md) |
+
+Run the base step, then switch environments and run captioning on its output.
+
+### GPU memory
+
+- **Base:** running ST-P3 and SAM ViT-H on one 16 GB GPU runs out of memory (#6). Put SAM on a second GPU with `--sam_device cuda:1`, or use a GPU with more than 16 GB.
+- **Captions and Click2Chat:** the 13B Vicuna-based models need about 26 GB for their 16-bit weights alone. MiniGPT-4's `low_resource` option loads them in 8-bit, which roughly halves that.
+
 ## Data Preparation
 
 Please download the [NuScenes v1.0-trainval](https://www.nuscenes.org/download) dataset. Our dataset consists of 2 parts - Talk2BEV-Base and Talk2BEV-Captions, consisting of base (crops, perspective images, bev area centroids) and crop captions respectively.

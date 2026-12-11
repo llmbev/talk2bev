@@ -1,0 +1,3 @@
+# Evaluation (evaluation/eval_mcq.py, evaluation/eval_spops.py). Any Python 3.8+ environment works.
+# eval_spops.py needs nothing beyond the standard library; eval_mcq.py needs the OpenAI client.
+openai>=1.0
