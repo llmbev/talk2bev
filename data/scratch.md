@@ -57,15 +57,22 @@ Download the sam weights from [here](https://dl.fbaipublicfiles.com/segment_anyt
 
 To generate the base, please run the following commands:
 
+The base uses [ST-P3](https://github.com/OpenDriveLab/ST-P3) to predict the BEV. Download its released checkpoint ([`last.ckpt`](https://drive.google.com/file/d/1fPAzrgohTVeFfyXSUh5wUHB_US8v9HFa/view)) and the nuScenes-lidarseg annotations, then run:
+
 ```bash
 cd data
-python3 generate_base.py --data_path <path-to-nuscenes-v1.0-trainval> --save_path <path-to-save> --bev pred/gt
+python3 generate_base.py --data_path <path-to-nuscenes-v1.0-trainval> --save_path <path-to-save> \
+    --checkpoint <path-to-last.ckpt> --sam_checkpoint <path-to-sam_vit_h_4b8939.pth> --bev pred
 ```
+
+Use `--bev gt` for the ground-truth BEV. This step needs the ST-P3 environment only; it does not import LLaVA, MiniGPT-4 or LAVIS. ST-P3 and SAM ViT-H together may not fit on a 16 GB GPU: pass `--sam_device cuda:1` to put SAM on a second GPU.
 
 ## Captioning
 
-To generate the captions for each scene object, please run the following commands:
+To caption each scene object, run this in the environment of the captioning model you choose:
 
 ```bash
-python3 generate_captions.py --model <captioning-model> --data_path <path-to-base-folder> --json_name pred/gt --start <start_index> --end <end-index> 
+python3 generate_captions.py --model minigpt4|instructblip2|blip2 --data_path <path-to-base-folder> --bev pred --start <start-index> --end <end-index>
 ```
+
+Captions are added to `scene/answer_pred_both.json` (or `scene/answer_gt.json` with `--bev gt`) as `<model>_*` keys, so you can run several models on the same folder one after another. Pass `--save_path` to write the captioned files elsewhere.
