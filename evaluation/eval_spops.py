@@ -1,79 +1,110 @@
-import numpy as np
-import re
+"""Score spatial operators on predicted BEV objects against ground-truth BEV objects.
+
+Each sample folder of a Talk2BEV-Base directory (see data/format.md) must hold
+scene/answer_gt.json and scene/answer_pred_both.json. Objects are matched between
+the two by their nuScenes annotation token.
+
+    python eval_spops.py --data_path <talk2bev-base-folder>
+"""
+import argparse
 import json
-import decimal
 import os
 
-from spatial_operators import *
+from spatial_operators import (
+    EGO_ID,
+    dist_score,
+    filter_front,
+    filter_rear,
+    find_distance,
+    find_objects_within_distance,
+    get_k_closest_objects,
+    iou,
+    object_key,
+)
 
-s1 = 0
-s2 = 0
-dir1 = 'spatial_gt/' # path to GT jsons
-dir2 = 'spatial_pred/' # path to answer jsons
+NEAR_M = 20  # radius used by the "objects within" questions
 
-files = os.listdir(dir1)
 
-for fll in files:
-    key = fll[:-5]
+def by_key(objs, key):
+    for obj in objs:
+        if object_key(obj) == key:
+            return obj
+    return None
 
-    json_gt = json.load(open(dir1[8:]+key+'.json'))
-    json_pd = json.load(open(dir2[8:]+key+'.json'))
 
-    # Question 1
-    d1 = get_object_dist(json_gt, json_gt[0]['token'][0])
-    d2 = get_object_dist(json_pd, json_gt[0]['token'][0])
-    s1 += dist_score(d1, d2)
+def distance_from_ego(objs, key):
+    obj = by_key(objs, key)
+    return None if obj is None else find_distance(objs, EGO_ID, obj["object_id"])
 
-    # Question 2
-    d1 = get_object_dist(json_gt, json_gt[1]['token'][0])
-    d2 = get_object_dist(json_pd, json_gt[1]['token'][0])
-    s1 += dist_score(d1, d2)
 
-    # Question 3
-    d1 = distance_between_objects(json_gt, json_gt[0]['token'][0], json_gt[1]['token'][0])
-    d2 = distance_between_objects(json_pd, json_gt[0]['token'][0], json_gt[1]['token'][0])
-    s1 += dist_score(d1, d2)
+def distance_between(objs, key1, key2):
+    o1, o2 = by_key(objs, key1), by_key(objs, key2)
+    if o1 is None or o2 is None:
+        return None
+    return find_distance(objs, o1["object_id"], o2["object_id"])
 
-    # Question 4
-    jgt = get_k_closest_jsons(json_gt, 2)
-    jpd = get_k_closest_jsons(json_pd, 2)
-    d1 = distance_between_objects(json_gt, jgt[0]['token'][0], jgt[1]['token'][0])
-    d2 = distance_between_objects(json_pd, jpd[0]['token'][0], jpd[1]['token'][0])
-    s1 += dist_score(d1, d2)
 
-    dd = 20
+def score_sample(gt, pd):
+    """Return (distance scores, IoU scores) for one sample; needs at least 2 GT objects."""
+    k0, k1 = object_key(gt[0]), object_key(gt[1])
+    dist = [
+        # Q1-Q2: distance of a given object from the ego vehicle
+        dist_score(distance_from_ego(gt, k0), distance_from_ego(pd, k0)),
+        dist_score(distance_from_ego(gt, k1), distance_from_ego(pd, k1)),
+        # Q3: distance between two given objects
+        dist_score(distance_between(gt, k0, k1), distance_between(pd, k0, k1)),
+    ]
+    # Q4: distance between the two objects closest to the ego vehicle
+    cgt, _ = get_k_closest_objects(gt, EGO_ID, 2)
+    cpd, _ = get_k_closest_objects(pd, EGO_ID, 2)
+    d_gt = find_distance(gt, cgt[0]["object_id"], cgt[1]["object_id"])
+    d_pd = find_distance(pd, cpd[0]["object_id"], cpd[1]["object_id"]) if len(cpd) == 2 else None
+    dist.append(dist_score(d_gt, d_pd))
 
-    # Question 5
-    jgt = distance_filtering(json_gt, dd)
-    jpd = distance_filtering(json_pd, dd)
-    s2 += iou(jgt, jpd)
+    def near(objs):
+        return find_objects_within_distance(objs, EGO_ID, NEAR_M)
 
-    # Question 6
-    jgt = get_k_closest_jsons(json_gt, 3)
-    jpd = get_k_closest_jsons(json_pd, 3)
-    s2 += iou(jgt, jpd)
+    def closest(objs, k):
+        return get_k_closest_objects(objs, EGO_ID, k)[0]
 
-    # Question 7
-    jgt = filter_front(json_gt)
-    jgt = distance_filtering(jgt, dd)
-    jpd = filter_front(json_pd)
-    jpd = distance_filtering(jpd, dd)
-    s2 += iou(jgt, jpd)
+    # the direction filters return sub-lists; ids stay valid in them because the ego is id 0
+    ious = [
+        iou(near(pd), near(gt)),                                    # Q5: objects within 20 m
+        iou(closest(pd, 3), closest(gt, 3)),                        # Q6: 3 closest objects
+        iou(near(filter_front(pd)), near(filter_front(gt))),        # Q7: objects in front within 20 m
+        iou(closest(filter_rear(pd), 3), closest(filter_rear(gt), 3)),  # Q8: 3 closest objects behind
+    ]
+    return dist, ious
 
-    # Question 8
-    jgt = filter_rear(json_gt)
-    jgt = get_k_closest_jsons(jgt, 3)
-    jpd = filter_rear(json_pd)
-    jpd = get_k_closest_jsons(jpd, 3)
-    s2 += iou(jgt, jpd)
 
-s1 = s1/4/7
-s1 = decimal.Decimal(s1)
-s1 = s1.quantize(decimal.Decimal('0.00'))
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--data_path", required=True, help="Talk2BEV-Base folder")
+    parser.add_argument("--gt_json", default="answer_gt.json")
+    parser.add_argument("--pred_json", default="answer_pred_both.json")
+    args = parser.parse_args()
 
-s2 = s2/4/7
-s2 = decimal.Decimal(s2)
-s2 = s2.quantize(decimal.Decimal('0.00'))
+    dist_scores, iou_scores, skipped = [], [], []
+    for sample in sorted(os.listdir(args.data_path)):
+        scene = os.path.join(args.data_path, sample, "scene")
+        gt_path, pd_path = os.path.join(scene, args.gt_json), os.path.join(scene, args.pred_json)
+        if not (os.path.exists(gt_path) and os.path.exists(pd_path)):
+            continue
+        gt, pd = json.load(open(gt_path)), json.load(open(pd_path))
+        if len(gt) < 2:
+            skipped.append(sample)
+            continue
+        d, i = score_sample(gt, pd)
+        dist_scores += d
+        iou_scores += i
 
-print("IoU:", s2)
-print("Distance Score:", s1)
+    n = len(dist_scores) // 4
+    if n == 0:
+        raise SystemExit(f"No samples with both {args.gt_json} and {args.pred_json} and at least 2 GT objects.")
+    print(f"Samples scored: {n} (skipped {len(skipped)} with fewer than 2 GT objects)")
+    print(f"IoU: {sum(iou_scores) / len(iou_scores):.2f}")
+    print(f"Distance Score: {sum(dist_scores) / len(dist_scores):.2f}")
+
+
+if __name__ == "__main__":
+    main()

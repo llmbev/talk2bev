@@ -1,9 +1,6 @@
-import openai
-import os
-
-# chat gpt credentials
-ORGANIZATION = os.getenv("ORGANIZATION")
-API_KEY = os.getenv("API_KEY")
+"""Prompts and a small OpenAI client for Talk2BEV evaluation (openai>=1.0)."""
+import json
+import re
 
 # question types to ask
 QUESTION_TYPES = ["SPATIAL_REASONING", "INSTANCE_ATTRIBUTE", "INSTANCE_COUNTING", "VISUAL_REASONING"]
@@ -25,11 +22,15 @@ EXAMPLE_MCQ = "Here is an example\
 
 # scene data format
 SCENE_FORMAT = {
-	"bev_centroid": "2D coordinates of the center of the object",
-	"bev_area": "2D area of the object",
-  "brief_label": "A brief caption describing the object.",
-  "bg_description": "A description of the background around the object.",
-  "weather": "Weather description of the scene"
+    "object_id": "ID of the object (the ego-vehicle is 0)",
+    "bev_centroid": "2D coordinates of the center of the object, in meters",
+    "bev_area": "2D area of the object, in square meters",
+    "matched_cam": "the camera that sees the object",
+    "<model>_crop_brief": "A brief caption describing the object.",
+    "<model>_crop_lights1, <model>_crop_lights2": "Whether the object's indicators are on, and whether its front or rear is seen.",
+    "<model>_crop_text": "Any text written on the object.",
+    "<model>_bg_description, <model>_bg_unusual": "A description of the background around the object, and anything unusual in it.",
+    "<model>_bg_weather": "Weather and time of day of the scene",
 }
 
 # question context
@@ -72,20 +73,55 @@ SPATIAL_OPERATORS_LIST = [
     "filter_size(list_of_objects, object_id, distance, min_size, max_size): Within the the list of objects, itfinds the objects which have size between min_size and max_size and are within d distance to the object with id object_id"
 ]
 
-def setup_question_generation(question_type):
-    message = f"You will be given, as input a 2D road scene in Bird's Eye View, as a list. The ego-vehicle is at (100, 100) facing along the positive Y-axis. Each entry in the list describes one object in the scene, with the following five fields: \
+MCQ_JSON_FORMAT = '[{"question": "...", "options": {"A": "...", "B": "...", "C": "...", "D": "..."}, "answer": "A"}, ...]'
+
+
+def setup_question_generation(question_type, num_questions=NUM_PER_TYPE):
+    message = f"You will be given, as input a 2D road scene in Bird's Eye View, as a list. The ego-vehicle is at (0, 0) facing along the positive Y-axis; positive X is to its right. Each entry in the list describes one object in the scene, with the following fields: \
     \n{str(SCENE_FORMAT)}\n\
-    Once you have parsed the JSON and are ready to generate question about the scene, Create {NUM_PER_TYPE} distinct multi-choice question about the scene, and provide the choices and answer. Each question should have 4 options, out of which only 1 should be correct. Do not use the object ID in the question. Do not mention the coordinates."# + "You have to return a list of JSONs each containing an MCQ question."
+    Once you have parsed the JSON and are ready to generate question about the scene, Create {num_questions} distinct multi-choice question about the scene, and provide the choices and answer. Each question should have 4 options, out of which only 1 should be correct. Do not use the object ID in the question. Do not mention the coordinates. "
     message += QUESTION_CONTEXT[question_type]
     return {
         "role": "system",
-        "content": message  + "Please provide answer as well. \n" + str(EXAMPLE_MCQ) + "\n . NOTE: DO NOT ask simple questions like 'What is the central object in the scene?', or What is the color of the car?." + "\n\n. "
-        # "content": message  + "Please provide answer as well. \n" + "\n . NOTE: DO NOT ask simple questions like 'What is the central object in the scene?'." + "\n\n. For each question, your JSON should contain - " + str(QUESTION_FORMAT) + "\n. Your final output should be a list of JSONs, and each string should be in double quotes. Please ensure your list can be parsed in a python program. Your string should be in double quotes. Please ensure this."
+        "content": message
+        + "\nNOTE: DO NOT ask simple questions like 'What is the central object in the scene?', or 'What is the color of the car?'."
+        + f"\nOutput ONLY a JSON list, one entry per question, in this form: {MCQ_JSON_FORMAT}. "
+        + "`answer` is the letter of the correct option. Use double quotes so the list parses as JSON.",
     }
+
+
+def parse_questions(text):
+    """Parse the question generator's output into [{"question", "options", "answer"}], skipping malformed entries."""
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
+    start, end = text.find("["), text.rfind("]")
+    if start == -1 or end == -1:
+        return []
+    try:
+        items = json.loads(text[start:end + 1])
+    except json.JSONDecodeError:
+        return []
+    questions = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        options, answer = item.get("options"), str(item.get("answer", "")).strip().upper()[:1]
+        if isinstance(item.get("question"), str) and isinstance(options, dict) and answer in options:
+            questions.append({"question": item["question"], "options": options, "answer": answer})
+    return questions
+
+
+def format_mcq(question):
+    return question["question"] + "\n" + "\n".join(f"{k}. {v}" for k, v in sorted(question["options"].items()))
+
+
+def parse_choice(text, letters="ABCD"):
+    """First standalone option letter in a model's answer ("B", "B.", "(B) ...", "Answer: B"), else None."""
+    match = re.search(rf"\b([{letters}])\b", text.strip().upper())
+    return match.group(1) if match else None
 
 def add_conversation_context(conversation_type):
     if conversation_type == "MCQ":
-        return  "The user will then begin to ask Multiple Choice Questions, and the task is to answer various user queries about the scene. For each question, answer with just one correct option. You should only output the correct answer. Do not give any explanation"
+        return  "The user will then begin to ask Multiple Choice Questions, and the task is to answer various user queries about the scene. For each question, answer with just one correct option. Output only the letter of the correct option. Do not give any explanation"
 
     if conversation_type == "SPATIAL":
         return  f"The user will then begin to ask questions, and the task is to answer various user queries about the scene. These questions will involve spatial reasoning. To assist with such queries, we have the following available functions:.\
@@ -95,7 +131,7 @@ def add_conversation_context(conversation_type):
                     The Object ID of ego-vehicle is 0. Only output this JSON. Do not output any explanation."
 
 def setup_conversation(conversation_type="MCQ"):
-    message = f"You will be given, as input a 2D road scene in Bird's Eye View, as a list. The ego-vehicle is at (0,0) facing along the positive Y-axis. Each entry in the list describes one object in the scene, with the following five fields: \
+    message = f"You will be given, as input a 2D road scene in Bird's Eye View, as a list. The ego-vehicle is at (0,0) facing along the positive Y-axis; positive X is to its right. Each entry in the list describes one object in the scene, with the following fields: \
                     \n\n {str(SCENE_FORMAT)}  \n\n  \
                 Once you have parsed the JSON and are ready to answer questions about the scene, please wait for the user to input JSON."
     message += add_conversation_context(conversation_type)
@@ -105,41 +141,32 @@ def setup_conversation(conversation_type="MCQ"):
     }
 
 class ChatGPTInteface:
-    def __init__(self, API_KEY, organization, model_name="gpt-4") -> None:
-        openai.api_key = API_KEY
-        openai.organization = organization
-        self.model_name = "gpt-4"
+    """Thin wrapper over the OpenAI chat API. Reads OPENAI_API_KEY (and OPENAI_ORG_ID) from the environment
+    unless api_key / organization are given. Methods return the reply text."""
 
-    def generate_question(self, data, question_type="DEFAULT"):
-        system_message = setup_question_generation(question_type)
-        user_message = {
-            "role": "user",
-            "content": str(data)
-        }
-        response = openai.ChatCompletion.create(
-            model=self.model_name,
-            messages=[
-                system_message, # prompt template
-                user_message # data
-            ],
-            temperature=0,
-            max_tokens=1024
-        )
-        return response
+    def __init__(self, api_key=None, organization=None, model_name="gpt-4", client=None) -> None:
+        if client is None:
+            from openai import OpenAI
 
-    def generate_conversation(self, data, question, conversation_type):
-        system_message = setup_conversation(conversation_type)
-        user_message = {
-            "role": "user",
-            "content": str(data) + ". The question is as follows \n" + str(question)
-        }
-        response = openai.ChatCompletion.create(
+            client = OpenAI(api_key=api_key, organization=organization)
+        self.client = client
+        self.model_name = model_name
+
+    def _chat(self, system_message, user_content, max_tokens):
+        response = self.client.chat.completions.create(
             model=self.model_name,
-            messages=[
-                system_message,
-                user_message
-            ],
+            messages=[system_message, {"role": "user", "content": user_content}],
             temperature=0,
-            max_tokens=1024
+            max_tokens=max_tokens,
         )
-        return response
+        return response.choices[0].message.content or ""
+
+    def generate_question(self, data, question_type="SPATIAL_REASONING", num_questions=NUM_PER_TYPE):
+        return self._chat(setup_question_generation(question_type, num_questions), json.dumps(data), max_tokens=2048)
+
+    def generate_conversation(self, data, question, conversation_type="MCQ"):
+        return self._chat(
+            setup_conversation(conversation_type),
+            json.dumps(data) + ". The question is as follows \n" + str(question),
+            max_tokens=256 if conversation_type == "MCQ" else 1024,
+        )

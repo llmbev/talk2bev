@@ -53,31 +53,32 @@ If you want to generate the dataset from scratch, please follow the process [her
 
 ## Evaluation
 
-Evaluation on Talk2BEV happens via 2 methods - MCQs (from Talk2BEV-Bench) and Spatial Operators. We use GPT-4 for our evaluation. Please follow the instructions in [GPT-4](https://platform.openai.com/) and initialize the API key and Organization in your os env.
+Evaluation on Talk2BEV happens via 2 methods - MCQs and Spatial Operators. Both read a Talk2BEV-Base folder in which each sample has `scene/answer_gt.json` and `scene/answer_pred_both.json` (see [format](./data/format.md)). We use GPT-4 for our evaluation; install `openai>=1.0` and set your [OpenAI](https://platform.openai.com/) key in your environment:
 
 ```bash
-ORGANIZATION=<your-organization>
-API_KEY=<your-api-key>
+pip install "openai>=1.0"
+export OPENAI_API_KEY=<your-api-key>
+export OPENAI_ORG_ID=<your-organization>   # optional
 ```
 
 ### Evaluating - MCQs
 
-To obtain the accuracy for a MCQs, please run the following command:
+GPT-4 writes multiple-choice questions from the ground-truth BEV and answers them from the predicted BEV; an answer counts as correct when its option letter matches. To obtain the accuracy:
 
 ```bash
 cd evaluation
-python eval_mcq.py
+python eval_mcq.py --data_path <talk2bev-base-folder>
 ```
 
-This will yield the accuracy for the MCQs.
+This prints the accuracy per question type and overall, and writes every question and answer to `logs.csv`. Use `--question_model` and `--answer_model` to choose other models.
 
 ### Evaluating Spatial Operators
 
-To obtain the distance error, IoU for a MCQs, please run the following command:
+To obtain the distance score and IoU of spatial-operator queries on the predicted BEV against the ground-truth BEV (no API key needed):
 
 ```bash
 cd evaluation
-python eval_spops.py
+python eval_spops.py --data_path <talk2bev-base-folder>
 ```
 
 ## Click2Chat
