@@ -1,0 +1,8 @@
+# Talk2BEV-Captions (data/generate_captions.py), on top of the environment of the captioning model you use:
+#   --model minigpt4               -> MiniGPT-4's environment (https://github.com/Vision-CAIR/MiniGPT-4), plus Vicuna weights (PrepareVicuna.md)
+#   --model blip2 / instructblip2  -> pip install salesforce-lavis
+# then:
+#   pip install -r requirements/captions.txt
+numpy
+Pillow
+tqdm

@@ -1,0 +1,11 @@
+# Talk2BEV-Base generation (data/generate_base.py).
+# Install on top of ST-P3's own conda environment:
+#   git clone https://github.com/OpenDriveLab/ST-P3.git
+#   conda env create -f ST-P3/environment.yml
+#   conda activate stp3
+#   pip install -r requirements/base.txt
+nuscenes-devkit
+opencv-python
+Pillow
+tqdm
+segment-anything @ git+https://github.com/facebookresearch/segment-anything.git
