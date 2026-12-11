@@ -13,53 +13,18 @@ from llava.model.builder import load_pretrained_model
 from llava.utils import disable_torch_init
 from llava.mm_utils import tokenizer_image_token, get_model_name_from_path, KeywordsStoppingCriteria
 
-from transformers import TextStreamer
-# Load model directly
-# Use a pipeline as a high-level helper
-from transformers import pipeline
-
-from PIL import Image
-
-from minigpt4.common.config import Config
-from minigpt4.common.dist_utils import get_rank
-from minigpt4.common.registry import registry
-from minigpt4.conversation.conversation import Chat, CONV_VISION
-
-# imports modules for registration
-from minigpt4.datasets.builders import *
-from minigpt4.models import *
-from minigpt4.processors import *
-from minigpt4.runners import *
-from minigpt4.tasks import *
-
-from nuscenes.utils.data_classes import PointCloud, LidarPointCloud, RadarPointCloud, Box
-from nuscenes.utils.geometry_utils import view_points, box_in_image, BoxVisibility, transform_matrix
+from nuscenes.utils.data_classes import LidarPointCloud
+from nuscenes.utils.geometry_utils import view_points
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Demo")
+    parser = argparse.ArgumentParser(description="Talk2BEV Click2Chat (LLaVA)")
     parser.add_argument("--sam-checkpoint", type=str, default="sam_vit_h_4b8939.pth", help="path to sam weights.")
-    parser.add_argument("--model-path", type=str, default="/raid/t1/scratch/vikrant.dewangan/LLaVA/ckpt-old/", help="path to llava weights.")
+    parser.add_argument("--model-path", type=str, required=True, help="path to llava weights.")
     parser.add_argument("--gpu-id", type=int, default=0, help="specify the gpu to load the model.")
-    parser.add_argument("--conv-mode", type=int, default="llava_v1", help="specify the gpu to load the model.")
-    parser.add_argument(
-        "--options",
-        nargs="+",
-        help="override some settings in the used config, the key-value pair "
-        "in xxx=yyy format will be merged into config file (deprecate), "
-        "change to --cfg-options instead.",
-    )
+    parser.add_argument("--conv-mode", type=str, default="llava_v1", help="LLaVA conversation template, e.g. llava_v1.")
+    parser.add_argument("--load-8bit", action="store_true", help="load LLaVA in 8-bit to save GPU memory.")
     args = parser.parse_args()
     return args
-
-def setup_seeds(config):
-    seed = config.run_cfg.seed + get_rank()
-
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-
-    cudnn.benchmark = False
-    cudnn.deterministic = True
 
 def distance(x1, y1, z1, x2, y2, z2):
     return ((x1 - x2) ** 2 + (y1 - y2) ** 2 + 0 * (z1 - z2) ** 2) ** ( 1 / 2)
@@ -168,35 +133,17 @@ def get_image_projected_points(cam_left, cam_front, cam_right, cam_rear_left, ca
 
 print('Initializing Chat')
 args = parse_args()
-cfg = Config(args)
-
-args.image_file = "/home/t1/vikrant.dewangan/llm-bev/MiniGPT-4/sample.jpg"
-args.model_base = None
+torch.cuda.set_device(args.gpu_id)
+device = f"cuda:{args.gpu_id}"
 
 ################ LLAVA #############
-# model_name = get_model_name_from_path(args.model_path)
+# the builder only loads the multimodal model when "llava" is in the name
 model_name = "llava"
-tokenizer, model, image_processor, context_len = load_pretrained_model(args.model_path, args.model_base, model_name, True, True)
-
-if 'llama-2' in model_name.lower():
-    conv_mode = "llava_llama_2"
-elif "v1" in model_name.lower():
-    conv_mode = "llava_v1"
-elif "mpt" in model_name.lower():
-    conv_mode = "mpt"
-else:
-    conv_mode = "llava_v0"
+# positional arguments only: LLaVA v1.1's builder has no `device` argument
+tokenizer, model, image_processor, context_len = load_pretrained_model(args.model_path, None, model_name, args.load_8bit)
+device = model.device
+conv_template = conv_templates[args.conv_mode]
 print('Initialization Finished')
-
-if args.conv_mode is not None and conv_mode != args.conv_mode:
-    print('[WARNING] the auto inferred conversation mode is {}, while `--conv-mode` is {}, using {}'.format(conv_mode, args.conv_mode, args.conv_mode))
-else:
-    args.conv_mode = conv_mode
-conv = conv_templates[args.conv_mode].copy()
-if "mpt" in model_name.lower():
-    roles = ('user', 'assistant')
-else:
-    roles = conv.roles
 
 ####################################
 
@@ -207,59 +154,70 @@ else:
 
 from segment_anything import sam_model_registry, SamPredictor
 
-model_type = "vit_h"
-device = "cuda"
-
-sam = sam_model_registry[model_type](checkpoint=args.sam_checkpoint)
-sam.to(device=device)
+sam = sam_model_registry["vit_h"](checkpoint=args.sam_checkpoint)
+sam.to(device=f"cuda:{args.gpu_id}")
 predictor = SamPredictor(sam)
 
 # ========================================
 #             Gradio Setting
 # ========================================
+# Each browser session keeps its own conversation and image in gr.State, so
+# turns and users never share a conversation. The image token goes into the
+# first user turn only, and each reply is stored back into the conversation.
 
-def gradio_reset(img_list):
-    return None, gr.update(value=None, interactive=True), gr.update(placeholder='Please upload your image first', interactive=False),gr.update(value="Upload & Start Chat", interactive=True)
+def gradio_reset():
+    return ([], None, None, gr.update(value=None, interactive=True),
+            gr.update(value='', placeholder='Please upload your image first', interactive=False),
+            gr.update(value="Submit Mask & Start Chat", interactive=True))
 
-def upload_img(gr_img, text_input):
+def upload_img(gr_img):
     if gr_img is None:
-        return None, None, gr.update(interactive=True), None
-    image = gr_img
-    image_tensor = image_processor.preprocess(image, return_tensors='pt')['pixel_values'].half().to(device)
-    image = None
-    return image_tensor, gr.update(interactive=False), gr.update(interactive=True, placeholder='Type and press Enter'), gr.update(value="Start Chatting", interactive=False)
+        return None, None, gr.update(interactive=True), gr.update(interactive=False), gr.update(interactive=True)
+    image_tensor = image_processor.preprocess(gr_img, return_tensors='pt')['pixel_values'].half().to(device)
+    conv = conv_template.copy()
+    return (image_tensor, conv, gr.update(interactive=False),
+            gr.update(interactive=True, placeholder='Type and press Enter'),
+            gr.update(value="Start Chatting", interactive=False))
 
-def gradio_ask(user_message, image, chatbot):
-    if len(user_message) == 0:
-        return gr.update(interactive=True, placeholder='Input should not be empty!'), chatbot, chat_state
-    if model.config.mm_use_im_start_end:
-        inp = DEFAULT_IM_START_TOKEN + DEFAULT_IMAGE_TOKEN + DEFAULT_IM_END_TOKEN + '\n' + user_message
+def gradio_ask(user_message, conv, chatbot):
+    if conv is None:
+        return gr.update(value='', placeholder='Please upload your image first'), conv, chatbot
+    if len(user_message.strip()) == 0:
+        return gr.update(interactive=True, placeholder='Input should not be empty!'), conv, chatbot
+    if len(conv.messages) == 0:  # first turn carries the image
+        if model.config.mm_use_im_start_end:
+            user_message_with_image = DEFAULT_IM_START_TOKEN + DEFAULT_IMAGE_TOKEN + DEFAULT_IM_END_TOKEN + '\n' + user_message
+        else:
+            user_message_with_image = DEFAULT_IMAGE_TOKEN + '\n' + user_message
+        conv.append_message(conv.roles[0], user_message_with_image)
     else:
-        inp = DEFAULT_IMAGE_TOKEN + '\n' + user_message
-    conv.append_message(conv.roles[0], inp)
-    chatbot = chatbot + [[user_message, None]]
+        conv.append_message(conv.roles[0], user_message)
+    conv.append_message(conv.roles[1], None)
+    return '', conv, chatbot + [[user_message, None]]
+
+def gradio_answer(conv, image_tensor, chatbot, temperature):
+    if conv is None or image_tensor is None or not chatbot or chatbot[-1][1] is not None:
+        return conv, chatbot
     prompt = conv.get_prompt()
-    input_ids = tokenizer_image_token(prompt, tokenizer, IMAGE_TOKEN_INDEX, return_tensors='pt').unsqueeze(0).cuda()
+    input_ids = tokenizer_image_token(prompt, tokenizer, IMAGE_TOKEN_INDEX, return_tensors='pt').unsqueeze(0).to(device)
     stop_str = conv.sep if conv.sep_style != SeparatorStyle.TWO else conv.sep2
-    keywords = [stop_str]
-    stopping_criteria = KeywordsStoppingCriteria(keywords, tokenizer, input_ids)
-    streamer = TextStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True)
-    return image, streamer, stopping_criteria, input_ids, chatbot
+    stopping_criteria = KeywordsStoppingCriteria([stop_str], tokenizer, input_ids)
+    with torch.inference_mode():
+        output_ids = model.generate(
+            input_ids,
+            images=image_tensor,
+            do_sample=temperature > 0,
+            temperature=temperature,
+            max_new_tokens=1024,
+            use_cache=True,
+            stopping_criteria=[stopping_criteria])
 
-def gradio_answer(input_ids, streamer, stopping_criteria, image_tensor, chatbot):
-    output_ids = model.generate(
-        input_ids,
-        images=image_tensor,
-        do_sample=True,
-        temperature=1.0,
-        max_new_tokens=1024,
-        streamer=streamer,
-        use_cache=True,
-        stopping_criteria=[stopping_criteria])
-
-    outputs = tokenizer.decode(output_ids[0, input_ids.shape[1]:]).strip()
+    outputs = tokenizer.decode(output_ids[0, input_ids.shape[1]:], skip_special_tokens=True).strip()
+    if outputs.endswith(stop_str):
+        outputs = outputs[:-len(stop_str)].strip()
+    conv.messages[-1][-1] = outputs
     chatbot[-1][1] = outputs
-    return chatbot
+    return conv, chatbot
 
 title = """<h1 align="center">Talk2BEV: Demo</h1>"""
 description = """<h3>Upload BEV, perspective images, LiDAR point cloud and start chatting!</h3>"""
@@ -292,10 +250,7 @@ with gr.Blocks() as demo:
     # gr.Markdown(article)
 
     image_tensor = gr.State()
-    streamer = gr.State()
-    stopping_criteria = gr.State()
-    img = gr.State()
-    input_ids = gr.State()
+    conv_state = gr.State()
 
     tolerance = gr.Slider(label="Tolerance", info="How different colors can be in a segment.", minimum=0, maximum=256*3, value=50)
 
@@ -319,15 +274,6 @@ with gr.Blocks() as demo:
         clear = gr.Button("Clear All")
 
     with gr.Row():
-        num_beams = gr.Slider(
-            minimum=1,
-            maximum=10,
-            value=1,
-            step=1,
-            interactive=True,
-            label="beam search numbers)",
-        )
-        
         temperature = gr.Slider(
             minimum=0.1,
             maximum=2.0,
@@ -339,8 +285,6 @@ with gr.Blocks() as demo:
 
     with gr.Row():
         with gr.Column():
-            chat_state = gr.State()
-            img_list = gr.State()
             chatbot = gr.Chatbot(label='LLava')
             text_input = gr.Textbox(label='User', placeholder='Please upload your image first', interactive=False)
 
@@ -458,11 +402,11 @@ with gr.Blocks() as demo:
 
     bev_img.select(get_select_coords, [cam_left, cam_front, cam_right, cam_rear_left, cam_rear, cam_rear_right, bev_img, lidar_data, tolerance], image)
     
-    upload_button.click(upload_img, [image, text_input], [image_tensor, image, text_input, upload_button])
-    
-    text_input.submit(gradio_ask, [text_input, img, chatbot], [img, streamer, stopping_criteria, input_ids, chatbot]).then(
-        gradio_answer, [input_ids, streamer, stopping_criteria, image_tensor, chatbot], [chatbot]
-    )
-    clear.click(gradio_reset, [img], [chatbot, image, text_input, upload_button], queue=False)
+    upload_button.click(upload_img, [image], [image_tensor, conv_state, image, text_input, upload_button])
 
-demo.launch(share=True, enable_queue=True)
+    text_input.submit(gradio_ask, [text_input, conv_state, chatbot], [text_input, conv_state, chatbot]).then(
+        gradio_answer, [conv_state, image_tensor, chatbot, temperature], [conv_state, chatbot]
+    )
+    clear.click(gradio_reset, [], [chatbot, image_tensor, conv_state, image, text_input, upload_button], queue=False)
+
+demo.queue().launch(share=True)
